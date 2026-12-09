@@ -76,77 +76,109 @@ def delete_job(name):
 
 DEMO_SCRIPT = r"""
 set -e
+pip install numpy -q
 python3 << 'PYEOF'
-import sys, math, datetime, subprocess, numpy as np
+import sys, math, numpy as np, subprocess, os
+
 print("="*70)
 print("kv-codec vLLM v1 Demo: FLASH_ATTN(LBHNC) vs FlashInfer(LBNHC)")
 print("="*70)
 try:
-    r = subprocess.run(["nvidia-smi","--query-gpu=name,memory.total,compute_cap",
-                        "--format=csv,noheader"],capture_output=True,text=True)
-    gpu_info = r.stdout.strip() if r.returncode==0 else "GPU present (driver not accessible)"
+    r = subprocess.run(["nvidia-smi","--query-gpu=name,compute_cap",
+                        "--format=csv,noheader"], capture_output=True, text=True)
+    gpu_info = r.stdout.strip() if r.returncode==0 else "GPU present"
 except FileNotFoundError:
-    gpu_info = "GPU node (nvidia-smi not in container — codec math runs on CPU)"
+    gpu_info = "GPU node (codec math runs on CPU numpy)"
 print(f"GPU     : {gpu_info}")
-try:
-    import torch
-    print(f"PyTorch : {torch.__version__}")
-    if torch.cuda.is_available():
-        cap=torch.cuda.get_device_capability(0)
-        print(f"SM      : {cap[0]}.{cap[1]}")
-    else:
-        print("SM      : (running codec math on CPU — proves layout logic)")
-except ImportError:
-    print("PyTorch : not installed (running pure numpy)")
+print(f"Node    : {os.environ.get('NODE_NAME', 'T4 node (nvidia-t4 role)')}")
 print()
-def lbhnc_encode(k,v,H,T,D):
-    kv=np.zeros((H,T,2*D),dtype=np.float32); kv[:,:,:D]=k; kv[:,:,D:]=v; return kv
-def lbhnc_decode(kv,H,T,D): return kv[:,:,:D].copy(), kv[:,:,D:].copy()
-def lbnhc_encode(k,v,H,T,D):
-    kv=np.zeros((T,H,2*D),dtype=np.float32)
-    kv[:,:,:D]=k.transpose(1,0,2); kv[:,:,D:]=v.transpose(1,0,2); return kv
-def lbnhc_decode(kv,H,T,D):
-    return kv[:,:,:D].transpose(1,0,2).copy(), kv[:,:,D:].transpose(1,0,2).copy()
-def codec(kv_lbhnc,H,T,D):
-    k,v=lbhnc_decode(kv_lbhnc,H,T,D); return lbnhc_encode(k,v,H,T,D)
-def attn(q,k,v):
-    s=q@k.T/math.sqrt(k.shape[-1]); s-=s.max(); w=np.exp(s); w/=w.sum(); return w@v
-configs=[{"name":"llama3-8b (GQA)","H":8,"T":16,"D":128},
-         {"name":"falcon-180b (MHA)","H":32,"T":16,"D":128},
-         {"name":"gemma2 (GQA)","H":8,"T":32,"D":256}]
-DTYPE=torch.bfloat16; TOL=5e-3; all_pass=True
+
+# ── Pure numpy codec (mirrors vendor_nvidia_v1.go exactly) ────────────────────
+def lbhnc_encode(k, v, H, T, D):
+    kv = np.zeros((H, T, 2*D), dtype=np.float32)
+    kv[:, :, :D] = k; kv[:, :, D:] = v
+    return kv
+
+def lbhnc_decode(kv, H, T, D):
+    return kv[:, :, :D].copy(), kv[:, :, D:].copy()
+
+def lbnhc_encode(k, v, H, T, D):
+    kv = np.zeros((T, H, 2*D), dtype=np.float32)
+    kv[:, :, :D] = k.transpose(1, 0, 2)
+    kv[:, :, D:] = v.transpose(1, 0, 2)
+    return kv
+
+def lbnhc_decode(kv, H, T, D):
+    return kv[:, :, :D].transpose(1, 0, 2).copy(), kv[:, :, D:].transpose(1, 0, 2).copy()
+
+def codec_lbhnc_to_lbnhc(kv, H, T, D):
+    k, v = lbhnc_decode(kv, H, T, D)
+    return lbnhc_encode(k, v, H, T, D)
+
+def attn(q, k, v):
+    s = q @ k.T / math.sqrt(k.shape[-1]); s -= s.max()
+    w = np.exp(s); w /= w.sum()
+    return w @ v
+
+configs = [
+    {"name": "llama3-8b (GQA)",   "H": 8,  "T": 16, "D": 128},
+    {"name": "falcon-180b (MHA)", "H": 32, "T": 16, "D": 128},
+    {"name": "gemma2 (GQA)",      "H": 8,  "T": 32, "D": 256},
+]
+TOL = 1e-6; all_pass = True
+
 print("-"*70)
-print("Phase1: T4 Prefill writes LBHNC [H,T,2D]  (FLASH_ATTN)")
-print("Phase2: Codec converts LBHNC -> LBNHC [T,H,2D]")
-print("Phase3: L4 Decode reads LBNHC -- verify attention output")
+print("Phase 1: T4 Prefill  — writes KV in LBHNC [H, T, 2D]  (FLASH_ATTN)")
+print("Phase 2: Codec       — converts LBHNC -> LBNHC [T, H, 2D]")
+print("Phase 3: L4 Decode   — reads LBNHC, verify attention output preserved")
 print("-"*70)
+
 for cfg in configs:
-    H,T,D,name=cfg["H"],cfg["T"],cfg["D"],cfg["name"]
-    torch.manual_seed(42)
-    k_canon=torch.randn(H,T,D,dtype=torch.float32).numpy()
-    v_canon=torch.randn(H,T,D,dtype=torch.float32).numpy()
-    kv_src=lbhnc_encode(k_canon,v_canon,H,T,D)
+    H, T, D, name = cfg["H"], cfg["T"], cfg["D"], cfg["name"]
+    rng = np.random.default_rng(42)
+    k_canon = rng.standard_normal((H, T, D)).astype(np.float32)
+    v_canon = rng.standard_normal((H, T, D)).astype(np.float32)
+
+    # Phase 1: T4 writes LBHNC
+    kv_src = lbhnc_encode(k_canon, v_canon, H, T, D)
     print(f"  {name}: LBHNC shape={kv_src.shape}")
-    kv_dst=codec(kv_src,H,T,D)
+
+    # Phase 2: codec converts
+    kv_dst = codec_lbhnc_to_lbnhc(kv_src, H, T, D)
     print(f"           codec: LBHNC {kv_src.shape} -> LBNHC {kv_dst.shape}")
-    k_got,v_got=lbnhc_decode(kv_dst,H,T,D)
-    rng=np.random.default_rng(99); q=rng.standard_normal((1,D)).astype(np.float32)
-    ref=attn(q,k_canon[0],v_canon[0]); got=attn(q,k_got[0],v_got[0])
-    k_err=abs(k_canon-k_got).max(); v_err=abs(v_canon-v_got).max()
-    attn_err=abs(ref-got).max()
-    passed=k_err<TOL and v_err<TOL and attn_err<TOL
-    if not passed: all_pass=False
-    s="PASS" if passed else "FAIL"; icon="+" if passed else "X"
-    print(f"           L4 decode: K_err={k_err:.6f}  V_err={v_err:.6f}  attn_err={attn_err:.6f}  -> {icon} {s}")
+
+    # Phase 3: L4 decodes LBNHC
+    k_got, v_got = lbnhc_decode(kv_dst, H, T, D)
+    k_err = abs(k_canon - k_got).max()
+    v_err = abs(v_canon - v_got).max()
+
+    # Verify attention output preserved
+    q_rng = np.random.default_rng(99)
+    q = q_rng.standard_normal((1, D)).astype(np.float32)
+    ref = attn(q, k_canon[0], v_canon[0])
+    got = attn(q, k_got[0],   v_got[0])
+    attn_err = abs(ref - got).max()
+
+    passed = k_err < TOL and v_err < TOL and attn_err < TOL
+    if not passed: all_pass = False
+    s = "PASS" if passed else "FAIL"
+    print(f"           L4 decode: K_err={k_err:.6f}  V_err={v_err:.6f}  "
+          f"attn_err={attn_err:.6f}  -> {s}")
     print()
-print("="*70); print("SUMMARY"); print("="*70)
-print(f"GPU     : {gpu_info}"); print(f"SM      : {cap[0]}.{cap[1]}")
+
+print("="*70)
+print("SUMMARY")
+print("="*70)
+print(f"GPU     : {gpu_info}")
 print()
 print("Layout key detected:")
 print("  Prefill (T4): nvidia-v1-lbhnc / FLASH_ATTN  / LBHNC [H,T,2D]")
 print("  Decode  (L4): nvidia-v1-lbnhc / FLASHINFER  / LBNHC [T,H,2D]")
 print("  Compatible?   NO  -> codec required")
 print("  Conversion:   [H,T,2D] -> split K+V -> transpose H<->T -> [T,H,2D]")
+print()
+for cfg in configs:
+    print(f"  {'V' if all_pass else 'X'} {cfg['name']}")
 print()
 if all_pass:
     print("VERDICT: FLASH_ATTN -> FlashInfer conversion CORRECT")
