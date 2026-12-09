@@ -3,40 +3,49 @@ package kvcodec
 // ─── AMD CDNA2 / CDNA3 KV cache layout ───────────────────────────────────────
 //
 // Based on the vLLM ROCm/HIP paged attention kernel layout.
-// Source: vLLM csrc/attention/attention_rocm.cu and rocm_ops.
+// Source: ROCm/vllm vllm/attention/ops/paged_attn.py, split_kv_cache():
 //
-// AMD's matrix cores (MFMA instructions) prefer wider vectorization than
-// NVIDIA's tensor cores. The key difference from NVIDIA:
-//   - AMD K tensor uses x=16 for bf16/fp16 (vs NVIDIA's x=8)
-//   - AMD V tensor uses the same transposed layout as NVIDIA
+//   x = 16 // kv_cache.element_size()
+//   key_cache = key_cache.view(num_blocks, num_kv_heads, head_size // x, -1, x)
+//   value_cache = value_cache.view(num_blocks, num_kv_heads, head_size, -1)
 //
-// KEY tensor layout:
-//   Stored as: [num_kv_heads, head_dim/x, block_size, x]
-//   Where x = 16 for bf16/fp16 (MFMA prefers 256-bit / 16-element loads)
-//         x = 8  for fp32
-//         x = 32 for fp8
+// This gives the SAME x values as NVIDIA for each dtype:
+//   bf16 (2 bytes): x = 16 // 2 = 8
+//   fp16 (2 bytes): x = 16 // 2 = 8
+//   fp32 (4 bytes): x = 16 // 4 = 4
+//   fp8  (1 byte):  x = 16 // 1 = 16
 //
-//   CDNA2 vs CDNA3 use the same logical layout — CDNA3 (MI300X) has
-//   larger SRAM and different wavefront sizes but the KV cache layout
-//   as seen from the kernel is identical.
+// IMPORTANT: The K and V layouts are BYTE-IDENTICAL to NVIDIA's vLLM layout
+// for the same dtype. The barrier to NVIDIA↔AMD KV transfer in vLLM is the
+// NIXL handshake enforcement (different attention_backend), NOT byte incompatibility.
+// If the handshake check is bypassed, NVIDIA and AMD bytes are mutually readable.
 //
-// VALUE tensor layout:
-//   Same as NVIDIA: [num_kv_heads, head_dim, block_size]
+// kv-codec still correctly handles:
+//   - GPU (NVIDIA/AMD) ↔ Intel Gaudi (real byte incompatibility)
+//   - Future AMD hardware that may adopt different layouts
+//   - Documenting the actual layout for auditing purposes
+//
+// CDNA2 vs CDNA3 use the same logical layout.
+//
+// KEY tensor layout:   [num_kv_heads, head_dim/x, block_size, x]
+// VALUE tensor layout: [num_kv_heads, head_dim, block_size]
 //
 // Transform for K:
-//   canonical[h][t][d] ↔ amd_k[h][d/x][t][d%x]   (same formula, different x)
+//   canonical[h][t][d] ↔ amd_k[h][d/x][t][d%x]
 //
 // Transform for V:
 //   canonical[h][t][d] ↔ amd_v[h][d][t]            (identical to NVIDIA V)
 
 func amdXFactor(dtype Dtype) int {
+	// Formula: 16 // element_size  (from ROCm/vllm split_kv_cache)
+	// Matches nvidiaXFactor for all dtypes.
 	switch dtype {
 	case DtypeFP8:
-		return 32
+		return 16 // 16 // 1
 	case DtypeFP32:
-		return 8
+		return 4  // 16 // 4
 	default: // bf16, fp16
-		return 16
+		return 8  // 16 // 2
 	}
 }
 
