@@ -16,9 +16,9 @@ type KVBlock struct {
 
 // Reformat converts a KVBlock from its source layout to the target layout.
 //
-// If src and dst are compatible (same vendor + shape), it returns the input
-// unchanged — zero allocation, zero copy. This means the common case
-// (same-vendor prefill and decode) has no overhead at all.
+// If src and dst are compatible (same vendor + shape + backend), it returns
+// the input unchanged — zero allocation, zero copy. This means the common
+// case (same-vendor, same-backend prefill and decode) has no overhead at all.
 //
 // Otherwise it converts: src → canonical → dst.
 //
@@ -91,14 +91,31 @@ func decodeToCanonical(kBytes, vBytes []byte, src KVLayout) (kCanon, vCanon []fl
 	case VendorCanonical:
 		kCanon = bytesToFloat32(kBytes, src.Dtype)
 		vCanon = bytesToFloat32(vBytes, src.Dtype)
+
+	// NVIDIA — paged-tiled layout: K [H, D/x, T, x], V [H, D, T]
 	case VendorNvidiaAmpere, VendorNvidiaHopper:
 		kCanon, vCanon, err = nvidiaDecodeToCanonical(kBytes, vBytes, src)
+
+	// AMD PagedAttn legacy — same tiled layout as NVIDIA
 	case VendorAmdCdna2, VendorAmdCdna3:
 		kCanon, vCanon, err = amdDecodeToCanonical(kBytes, vBytes, src)
+
+	// AMD ROCM_ATTN (vLLM v1 default) — un-tiled LHBNC: K [H,T,D], V [H,T,D]
+	// Byte-identical to Intel Gaudi; delegates to rocmAttnDecodeToCanonical
+	// which wraps intelDecodeToCanonical (see vendor_amd_rocm.go).
+	case VendorAmdRocmAttn:
+		kCanon, vCanon, err = rocmAttnDecodeToCanonical(kBytes, vBytes, src)
+
+	// Intel Gaudi — un-tiled canonical: K [H,T,D], V [H,T,D]
 	case VendorIntelGaudi2, VendorIntelGaudi3:
 		kCanon, vCanon, err = intelDecodeToCanonical(kBytes, vBytes, src)
+
+	// Intel Xe GPU — layout not yet source-verified; refuse until confirmed
+	case VendorIntelXPU:
+		kCanon, vCanon, err = xpuDecodeToCanonical(kBytes, vBytes, src)
+
 	default:
-		err = fmt.Errorf("unknown vendor class: %s", src.VendorClass)
+		err = fmt.Errorf("unknown vendor class %q — add a vendor file and dispatch entry", src.VendorClass)
 	}
 	return
 }
@@ -110,14 +127,29 @@ func encodeFromCanonical(kCanon, vCanon []float32, dst KVLayout) (kBytes, vBytes
 	case VendorCanonical:
 		kBytes = float32ToBytes(kCanon, dst.Dtype)
 		vBytes = float32ToBytes(vCanon, dst.Dtype)
+
+	// NVIDIA — paged-tiled layout
 	case VendorNvidiaAmpere, VendorNvidiaHopper:
 		kBytes, vBytes, err = nvidiaEncodeFromCanonical(kCanon, vCanon, dst)
+
+	// AMD PagedAttn legacy — same tiled layout as NVIDIA
 	case VendorAmdCdna2, VendorAmdCdna3:
 		kBytes, vBytes, err = amdEncodeFromCanonical(kCanon, vCanon, dst)
+
+	// AMD ROCM_ATTN — un-tiled, delegates to rocmAttnEncodeFromCanonical
+	case VendorAmdRocmAttn:
+		kBytes, vBytes, err = rocmAttnEncodeFromCanonical(kCanon, vCanon, dst)
+
+	// Intel Gaudi — un-tiled canonical
 	case VendorIntelGaudi2, VendorIntelGaudi3:
 		kBytes, vBytes, err = intelEncodeFromCanonical(kCanon, vCanon, dst)
+
+	// Intel Xe GPU — stub
+	case VendorIntelXPU:
+		kBytes, vBytes, err = xpuEncodeFromCanonical(kCanon, vCanon, dst)
+
 	default:
-		err = fmt.Errorf("unknown vendor class: %s", dst.VendorClass)
+		err = fmt.Errorf("unknown vendor class %q — add a vendor file and dispatch entry", dst.VendorClass)
 	}
 	return
 }

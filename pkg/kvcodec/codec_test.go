@@ -347,6 +347,111 @@ func TestAttentionPreserved_AllPairs(t *testing.T) {
 	}
 }
 
+// ─── AMD ROCM_ATTN layout (vLLM v1 default) ──────────────────────────────────
+//
+// AmdCdna3RocmAttn uses un-tiled [H,T,D] — same as Intel Gaudi.
+// Roundtrip, cross-vendor with Gaudi, and cross-vendor with NVIDIA.
+
+func TestRoundtrip_AmdRocmAttn(t *testing.T) {
+	for _, m := range modelConfigs {
+		for _, dtype := range allDtypes {
+			name := fmt.Sprintf("amd-rocm-attn/%s/%s", m.name, dtype)
+			t.Run(name, func(t *testing.T) {
+				layout := AmdCdna3RocmAttn(m.numKVHeads, m.headDim, m.blockSize, dtype)
+				testRoundtrip(t, layout)
+			})
+		}
+	}
+}
+
+func TestCrossVendor_RocmAttnPairs(t *testing.T) {
+	pairs := []struct {
+		src, dst func(int, int, int, Dtype) KVLayout
+		tag      string
+	}{
+		// ROCM_ATTN ↔ Intel Gaudi: both [H,T,D], byte-identical — fast path
+		{AmdCdna3RocmAttn, IntelGaudi2, "AmdCdna3RocmAttn→IntelGaudi2"},
+		{IntelGaudi2, AmdCdna3RocmAttn, "IntelGaudi2→AmdCdna3RocmAttn"},
+		// ROCM_ATTN → NVIDIA: untile [H,T,D] → tile [H,D/x,T,x]
+		{AmdCdna3RocmAttn, NvidiaAmpere, "AmdCdna3RocmAttn→NvidiaAmpere"},
+		{NvidiaHopper, AmdCdna3RocmAttn, "NvidiaHopper→AmdCdna3RocmAttn"},
+		// ROCM_ATTN → PagedAttn-style AMD: untile → tile
+		{AmdCdna3RocmAttn, AmdCdna3, "AmdCdna3RocmAttn→AmdCdna3"},
+		{AmdCdna3, AmdCdna3RocmAttn, "AmdCdna3→AmdCdna3RocmAttn"},
+	}
+
+	for _, p := range pairs {
+		for _, m := range modelConfigs {
+			for _, dtype := range allDtypes {
+				name := fmt.Sprintf("%s/%s/%s", p.tag, m.name, dtype)
+				t.Run(name, func(t *testing.T) {
+					src := p.src(m.numKVHeads, m.headDim, m.blockSize, dtype)
+					dst := p.dst(m.numKVHeads, m.headDim, m.blockSize, dtype)
+					testCrossVendor(t, src, dst, name)
+				})
+			}
+		}
+	}
+}
+
+// TestCompatible_RocmAttnVsGaudi verifies that ROCM_ATTN and Gaudi are NOT
+// reported as compatible (different VendorClass) even though they have the
+// same byte layout. Compatible() checks VendorClass, not byte equivalence —
+// the caller must explicitly Reformat() even for fast-path pairs.
+//
+// Note: the Reformat fast path will detect byte-identical layouts and return
+// quickly, but Compatible() says "false" to force the caller to pass through
+// the codec, which guarantees the descriptor is updated correctly.
+func TestCompatible_RocmAttnVsGaudi(t *testing.T) {
+	rocm := AmdCdna3RocmAttn(8, 128, 16, DtypeBF16)
+	gaudi := IntelGaudi2(8, 128, 16, DtypeBF16)
+	if Compatible(rocm, gaudi) {
+		t.Error("Compatible() should return false for different VendorClasses even if bytes are identical")
+	}
+	t.Log("✓ ROCM_ATTN and Gaudi2 are not Compatible() (different VendorClass), correct")
+}
+
+// TestCompatible_BackendCheck verifies that two layouts with the same VendorClass
+// but different known AttentionBackends are NOT compatible.
+func TestCompatible_BackendCheck(t *testing.T) {
+	// Two NVIDIA Hopper layouts, different backends
+	fa2 := KVLayout{
+		VendorClass:      VendorNvidiaHopper,
+		AttentionBackend: BackendFlashAttn,
+		AttentionType:    AttentionGQA,
+		NumKVHeads:       8, HeadDim: 128, BlockSize: 16, Dtype: DtypeBF16,
+	}
+	flashInfer := KVLayout{
+		VendorClass:      VendorNvidiaHopper,
+		AttentionBackend: BackendFlashInfer,
+		AttentionType:    AttentionGQA,
+		NumKVHeads:       8, HeadDim: 128, BlockSize: 16, Dtype: DtypeBF16,
+	}
+	if Compatible(fa2, flashInfer) {
+		t.Error("Compatible() should return false when AttentionBackend differs")
+	}
+	t.Log("✓ Same VendorClass, different known backends → not Compatible()")
+
+	// Same VendorClass, same backend → compatible
+	fa2b := fa2
+	if !Compatible(fa2, fa2b) {
+		t.Error("Compatible() should return true for identical layouts")
+	}
+	t.Log("✓ Identical layouts → Compatible()")
+
+	// Unknown backend: skip backend check, use VendorClass only
+	unknown := KVLayout{
+		VendorClass:      VendorNvidiaHopper,
+		AttentionBackend: BackendUnknown,
+		AttentionType:    AttentionGQA,
+		NumKVHeads:       8, HeadDim: 128, BlockSize: 16, Dtype: DtypeBF16,
+	}
+	if !Compatible(fa2, unknown) {
+		t.Error("Compatible() should skip backend check when one side is BackendUnknown")
+	}
+	t.Log("✓ BackendUnknown: Compatible() skips backend check, falls through to VendorClass")
+}
+
 // ─── Fast path — same vendor zero cost ───────────────────────────────────────
 
 func TestCompatible_SameLayout_FastPath(t *testing.T) {
