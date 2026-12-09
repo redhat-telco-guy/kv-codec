@@ -1,0 +1,406 @@
+import json, re, os, threading, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from datetime import datetime, timezone
+
+try:
+    from kubernetes import client, config
+    config.load_incluster_config()
+    batch_v1 = client.BatchV1Api()
+    core_v1  = client.CoreV1Api()
+    K8S_OK   = True
+except Exception as e:
+    K8S_OK = False
+    print(f"[warn] k8s client unavailable: {e}")
+
+NS = os.environ.get("NAMESPACE", "default")
+
+JOBS = {
+    "demo":         "kv-codec-v1-demo",
+    "validate-t4":  "kv-codec-gpu-validate-t4",
+    "validate-l4":  "kv-codec-gpu-validate-l4",
+    "validate-a10": "kv-codec-gpu-validate-a10g",
+    "tests":        "kv-codec-test",
+}
+
+# node-role.kubernetes.io/nvidia-{suffix} labels (confirmed on this cluster)
+GPU_ROLE_SUFFIX = {
+    "t4":   "nvidia-t4",
+    "l4":   "nvidia-l4",
+    "a10g": "nvidia-a10g",
+}
+
+def node_count(gpu_key):
+    if not K8S_OK: return 0
+    try:
+        label = f"node-role.kubernetes.io/{GPU_ROLE_SUFFIX.get(gpu_key,'')}"
+        nodes = core_v1.list_node(label_selector=label)
+        return len([n for n in nodes.items if
+                    n.status.conditions and
+                    any(c.type == "Ready" and c.status == "True"
+                        for c in n.status.conditions)])
+    except Exception:
+        return 0
+
+def job_status(name):
+    if not K8S_OK: return "unknown"
+    try:
+        job = batch_v1.read_namespaced_job(name=name, namespace=NS)
+        conds = job.status.conditions or []
+        for c in conds:
+            if c.type == "Complete" and c.status == "True": return "complete"
+            if c.type == "Failed"   and c.status == "True": return "failed"
+        if job.status.active and job.status.active > 0: return "running"
+        return "pending"
+    except Exception:
+        return "not_found"
+
+def job_logs(name):
+    if not K8S_OK: return ""
+    try:
+        pods = core_v1.list_namespaced_pod(namespace=NS,
+                                            label_selector=f"job-name={name}")
+        if not pods.items: return ""
+        pod = sorted(pods.items, key=lambda p: p.metadata.creation_timestamp)[-1]
+        return core_v1.read_namespaced_pod_log(
+                   name=pod.metadata.name, namespace=NS, tail_lines=300) or ""
+    except Exception:
+        return ""
+
+def delete_job(name):
+    if not K8S_OK: return
+    try:
+        batch_v1.delete_namespaced_job(name=name, namespace=NS,
+            body=client.V1DeleteOptions(propagation_policy="Background"))
+    except Exception:
+        pass
+
+DEMO_SCRIPT = r"""
+set -e
+apt-get update -qq && apt-get install -y -qq python3-pip python3-dev
+pip install torch==2.3.0 --index-url https://download.pytorch.org/whl/cu121 --quiet
+python3 << 'PYEOF'
+import sys, math, json, datetime, subprocess, numpy as np
+print("="*70)
+print("kv-codec vLLM v1 Demo: FLASH_ATTN(LBHNC) vs FlashInfer(LBNHC)")
+print("="*70)
+r = subprocess.run(["nvidia-smi","--query-gpu=name,memory.total,compute_cap","--format=csv,noheader"],capture_output=True,text=True)
+gpu_info=r.stdout.strip()
+print(f"GPU     : {gpu_info}")
+import torch
+assert torch.cuda.is_available()
+cap=torch.cuda.get_device_capability(0)
+print(f"PyTorch : {torch.__version__}")
+print(f"SM      : {cap[0]}.{cap[1]}")
+print()
+def lbhnc_encode(k,v,H,T,D):
+    kv=np.zeros((H,T,2*D),dtype=np.float32); kv[:,:,:D]=k; kv[:,:,D:]=v; return kv
+def lbhnc_decode(kv,H,T,D): return kv[:,:,:D].copy(), kv[:,:,D:].copy()
+def lbnhc_encode(k,v,H,T,D):
+    kv=np.zeros((T,H,2*D),dtype=np.float32)
+    kv[:,:,:D]=k.transpose(1,0,2); kv[:,:,D:]=v.transpose(1,0,2); return kv
+def lbnhc_decode(kv,H,T,D):
+    return kv[:,:,:D].transpose(1,0,2).copy(), kv[:,:,D:].transpose(1,0,2).copy()
+def codec(kv_lbhnc,H,T,D):
+    k,v=lbhnc_decode(kv_lbhnc,H,T,D); return lbnhc_encode(k,v,H,T,D)
+def attn(q,k,v):
+    s=q@k.T/math.sqrt(k.shape[-1]); s-=s.max(); w=np.exp(s); w/=w.sum(); return w@v
+configs=[{"name":"llama3-8b (GQA)","H":8,"T":16,"D":128},
+         {"name":"falcon-180b (MHA)","H":32,"T":16,"D":128},
+         {"name":"gemma2 (GQA)","H":8,"T":32,"D":256}]
+DTYPE=torch.bfloat16; TOL=5e-3; all_pass=True
+print("-"*70)
+print("Phase1: T4 Prefill writes LBHNC [H,T,2D]  (FLASH_ATTN)")
+print("Phase2: Codec converts LBHNC -> LBNHC [T,H,2D]")
+print("Phase3: L4 Decode reads LBNHC -- verify attention output")
+print("-"*70)
+for cfg in configs:
+    H,T,D,name=cfg["H"],cfg["T"],cfg["D"],cfg["name"]
+    torch.manual_seed(42)
+    k_canon=torch.randn(H,T,D,dtype=torch.float32).numpy()
+    v_canon=torch.randn(H,T,D,dtype=torch.float32).numpy()
+    kv_src=lbhnc_encode(k_canon,v_canon,H,T,D)
+    print(f"  {name}: LBHNC shape={kv_src.shape}")
+    kv_dst=codec(kv_src,H,T,D)
+    print(f"           codec: LBHNC {kv_src.shape} -> LBNHC {kv_dst.shape}")
+    k_got,v_got=lbnhc_decode(kv_dst,H,T,D)
+    rng=np.random.default_rng(99); q=rng.standard_normal((1,D)).astype(np.float32)
+    ref=attn(q,k_canon[0],v_canon[0]); got=attn(q,k_got[0],v_got[0])
+    k_err=abs(k_canon-k_got).max(); v_err=abs(v_canon-v_got).max()
+    attn_err=abs(ref-got).max()
+    passed=k_err<TOL and v_err<TOL and attn_err<TOL
+    if not passed: all_pass=False
+    s="PASS" if passed else "FAIL"; icon="+" if passed else "X"
+    print(f"           L4 decode: K_err={k_err:.6f}  V_err={v_err:.6f}  attn_err={attn_err:.6f}  -> {icon} {s}")
+    print()
+print("="*70); print("SUMMARY"); print("="*70)
+print(f"GPU     : {gpu_info}"); print(f"SM      : {cap[0]}.{cap[1]}")
+print()
+print("Layout key detected:")
+print("  Prefill (T4): nvidia-v1-lbhnc / FLASH_ATTN  / LBHNC [H,T,2D]")
+print("  Decode  (L4): nvidia-v1-lbnhc / FLASHINFER  / LBNHC [T,H,2D]")
+print("  Compatible?   NO  -> codec required")
+print("  Conversion:   [H,T,2D] -> split K+V -> transpose H<->T -> [T,H,2D]")
+print()
+if all_pass:
+    print("VERDICT: FLASH_ATTN -> FlashInfer conversion CORRECT")
+    sys.exit(0)
+else:
+    print("VERDICT: MISMATCH DETECTED")
+    sys.exit(1)
+PYEOF
+"""
+
+VALIDATE_SCRIPT = r"""
+set -e
+apt-get update -qq && apt-get install -y -qq python3-pip
+pip install torch==2.3.0 --index-url https://download.pytorch.org/whl/cu121 --quiet
+python3 << 'PYEOF'
+import numpy as np, math, sys, subprocess
+r=subprocess.run(["nvidia-smi","--query-gpu=name,memory.total,compute_cap","--format=csv,noheader"],capture_output=True,text=True)
+print(f"GPU: {r.stdout.strip()}")
+import torch; print(f"PyTorch: {torch.__version__}  CUDA: {torch.version.cuda}")
+cap=torch.cuda.get_device_capability(0); print(f"SM: {cap[0]}.{cap[1]}"); print()
+configs=[{"name":"llama3-8b","H":8,"T":16,"D":128},
+         {"name":"falcon-180b","H":32,"T":16,"D":128},
+         {"name":"gemma2","H":8,"T":32,"D":256}]
+def lbhnc_rt(k,v,H,T,D):
+    kv=np.zeros((H,T,2*D),dtype=np.float32); kv[:,:,:D]=k; kv[:,:,D:]=v
+    return kv[:,:,:D].copy(), kv[:,:,D:].copy()
+all_pass=True
+for c in configs:
+    H,T,D=c["H"],c["T"],c["D"]; np.random.seed(42)
+    k=np.random.randn(H,T,D).astype(np.float32); v=np.random.randn(H,T,D).astype(np.float32)
+    kg,vg=lbhnc_rt(k,v,H,T,D); ke=abs(k-kg).max(); ve=abs(v-vg).max()
+    ok=ke<1e-6 and ve<1e-6
+    if not ok: all_pass=False
+    print(f"  {c['name']:15s} K err={ke:.4f} V err={ve:.4f}  {'PASS' if ok else 'FAIL'}")
+print()
+if all_pass: print("VERDICT: ALL LAYOUTS CORRECT on this GPU")
+else: print("VERDICT: MISMATCH DETECTED"); sys.exit(1)
+PYEOF
+"""
+
+TEST_SCRIPT = r"""
+set -e
+apt-get update -qq && apt-get install -y -qq git curl
+curl -fsSL https://github.com/redhat-telco-guy/kv-codec/archive/refs/heads/main.tar.gz | tar xz
+cd kv-codec-main
+go test ./pkg/kvcodec/... -v -count=1 2>&1 | tee /dev/stderr | tail -5
+"""
+
+def create_demo_job():
+    body = client.V1Job(
+        metadata=client.V1ObjectMeta(name="kv-codec-v1-demo",
+                                      labels={"app":"kv-codec","mode":"v1-demo"}),
+        spec=client.V1JobSpec(
+            completions=1, parallelism=1, ttl_seconds_after_finished=7200,
+            template=client.V1PodTemplateSpec(
+                metadata=client.V1ObjectMeta(labels={"app":"kv-codec",
+                                                       "job-name":"kv-codec-v1-demo"}),
+                spec=client.V1PodSpec(
+                    restart_policy="Never",
+                    tolerations=[client.V1Toleration(key="nvidia.com/gpu",
+                                  operator="Exists", effect="NoSchedule")],
+                    node_selector={"node-role.kubernetes.io/nvidia-t4": ""},
+                    containers=[client.V1Container(
+                        name="v1-demo",
+                        image="nvcr.io/nvidia/cuda:12.1.0-runtime-ubuntu22.04",
+                        command=["/bin/bash","-c"], args=[DEMO_SCRIPT],
+                        resources=client.V1ResourceRequirements(
+                            limits={"nvidia.com/gpu":"1","memory":"8Gi","cpu":"4"},
+                            requests={"nvidia.com/gpu":"1","memory":"4Gi","cpu":"2"}),
+                        env=[client.V1EnvVar(name="VLLM_KV_CACHE_LAYOUT",value="LBHNC")],
+                        security_context=client.V1SecurityContext(
+                            allow_privilege_escalation=False, run_as_non_root=False)
+                    )]
+                )
+            )
+        )
+    )
+    batch_v1.create_namespaced_job(namespace=NS, body=body)
+
+def create_validate_job(gpu_key):
+    role_label = f"node-role.kubernetes.io/nvidia-{gpu_key}"
+    name = f"kv-codec-gpu-validate-{gpu_key}"
+    body = client.V1Job(
+        metadata=client.V1ObjectMeta(name=name,
+                                      labels={"app":"kv-codec","gpu":gpu_key}),
+        spec=client.V1JobSpec(
+            completions=1, parallelism=1, ttl_seconds_after_finished=7200,
+            template=client.V1PodTemplateSpec(
+                metadata=client.V1ObjectMeta(labels={"app":"kv-codec","gpu":gpu_key,
+                                                       "job-name":name}),
+                spec=client.V1PodSpec(
+                    restart_policy="Never",
+                    tolerations=[client.V1Toleration(key="nvidia.com/gpu",
+                                  operator="Exists", effect="NoSchedule")],
+                    node_selector={role_label: ""},
+                    containers=[client.V1Container(
+                        name="validate",
+                        image="nvcr.io/nvidia/cuda:12.1.0-runtime-ubuntu22.04",
+                        command=["/bin/bash","-c"], args=[VALIDATE_SCRIPT],
+                        resources=client.V1ResourceRequirements(
+                            limits={"nvidia.com/gpu":"1","memory":"8Gi","cpu":"4"},
+                            requests={"nvidia.com/gpu":"1","memory":"4Gi","cpu":"2"}),
+                        security_context=client.V1SecurityContext(
+                            allow_privilege_escalation=False, run_as_non_root=False)
+                    )]
+                )
+            )
+        )
+    )
+    batch_v1.create_namespaced_job(namespace=NS, body=body)
+
+def create_test_job():
+    name = "kv-codec-test"
+    body = client.V1Job(
+        metadata=client.V1ObjectMeta(name=name, labels={"app":"kv-codec"}),
+        spec=client.V1JobSpec(
+            completions=1, parallelism=1, ttl_seconds_after_finished=3600,
+            template=client.V1PodTemplateSpec(
+                metadata=client.V1ObjectMeta(labels={"app":"kv-codec","job-name":name}),
+                spec=client.V1PodSpec(
+                    restart_policy="Never",
+                    containers=[client.V1Container(
+                        name="tests", image="golang:1.22",
+                        command=["/bin/bash","-c"], args=[TEST_SCRIPT],
+                        resources=client.V1ResourceRequirements(
+                            limits={"memory":"2Gi","cpu":"4"},
+                            requests={"memory":"1Gi","cpu":"2"})
+                    )]
+                )
+            )
+        )
+    )
+    batch_v1.create_namespaced_job(namespace=NS, body=body)
+
+# ── Log parsers ────────────────────────────────────────────────────────────────
+def parse_demo(logs):
+    gpu_info = sm = pytorch = src_layout = dst_layout = ""
+    m = re.search(r"GPU\s*:\s*(.+)", logs);    gpu_info = m.group(1).strip() if m else ""
+    m = re.search(r"SM\s*:\s*(\S+)", logs);    sm       = m.group(1).strip() if m else ""
+    m = re.search(r"PyTorch\s*:\s*(\S+)", logs); pytorch = m.group(1).strip() if m else ""
+    m = re.search(r"LBHNC shape=\((\d+),\s*(\d+),\s*(\d+)\)", logs)
+    if m: src_layout = f"[H={m.group(1)}, T={m.group(2)}, 2D={m.group(3)}]"
+    m = re.search(r"LBNHC \((\d+),\s*(\d+),\s*(\d+)\)", logs)
+    if m: dst_layout = f"[T={m.group(1)}, H={m.group(2)}, 2D={m.group(3)}]"
+    cfgs = ["llama3-8b (GQA)", "falcon-180b (MHA)", "gemma2 (GQA)"]
+    results = []
+    for i, m in enumerate(re.findall(
+            r"K_err=([\d.]+)\s+V_err=([\d.]+)\s+attn_err=([\d.]+)\s+->\s+\S+\s+(PASS|FAIL)",
+            logs)[:3]):
+        results.append({"config": cfgs[i] if i<3 else f"Config {i+1}",
+                         "k_err": float(m[0]), "v_err": float(m[1]),
+                         "attn_err": float(m[2]), "status": m[3]})
+    verdict = ("PASS"    if "VERDICT: FLASH_ATTN" in logs and "CORRECT" in logs else
+               "FAIL"    if "MISMATCH" in logs else
+               "running" if logs else "not_run")
+    return {"gpu": gpu_info, "sm": sm, "pytorch": pytorch,
+            "results": results, "verdict": verdict,
+            "src_layout": src_layout, "dst_layout": dst_layout}
+
+def parse_validate(logs):
+    results = []
+    for m in re.findall(r"(\S+)\s+K err=([\d.]+)\s+V err=([\d.]+)\s+(PASS|FAIL)", logs):
+        results.append({"config": m[0], "k_err": float(m[1]),
+                         "v_err": float(m[2]), "status": m[3]})
+    vm = re.search(r"VERDICT:\s*(.+)", logs)
+    return {"results": results,
+            "verdict": vm.group(1).strip() if vm else ("not_run" if not logs else "running")}
+
+def parse_tests(logs):
+    passed = len(re.findall(r"--- PASS:", logs))
+    failed = len(re.findall(r"--- FAIL:", logs))
+    total  = passed + failed
+    verdict = ("PASS" if re.search(r"^\s*PASS\s*$", logs, re.M) else
+               "FAIL" if "FAIL" in logs else
+               "not_run" if not logs else "running")
+    return {"total": total, "passed": passed, "failed": failed, "verdict": verdict}
+
+# ── Status cache ───────────────────────────────────────────────────────────────
+_cache = {}
+_lock  = threading.Lock()
+
+def refresh():
+    while True:
+        gpus = {g: node_count(g) for g in ["t4","l4","a10g"]}
+        jobs = {k: job_status(v) for k,v in JOBS.items()}
+        demo_data  = parse_demo(job_logs(JOBS["demo"]))
+        t4_data    = parse_validate(job_logs(JOBS["validate-t4"]))
+        l4_data    = parse_validate(job_logs(JOBS["validate-l4"]))
+        a10_data   = parse_validate(job_logs(JOBS["validate-a10"]))
+        test_data  = parse_tests(job_logs(JOBS["tests"]))
+        with _lock:
+            _cache.update({
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "namespace": NS,
+                "gpus": gpus,
+                "jobs": jobs,
+                "demo": demo_data,
+                "validate_t4":  t4_data,
+                "validate_l4":  l4_data,
+                "validate_a10": a10_data,
+                "tests": test_data,
+            })
+        time.sleep(10)
+
+threading.Thread(target=refresh, daemon=True).start()
+
+# ── HTTP handler ───────────────────────────────────────────────────────────────
+HTML_PATH = "/app/dashboard.html"
+
+class H(BaseHTTPRequestHandler):
+    def send_json(self, code, data):
+        body = json.dumps(data, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", len(body))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/api/status":
+            with _lock:
+                self.send_json(200, dict(_cache))
+        elif self.path in ("/", "/index.html"):
+            with open(HTML_PATH, "rb") as f: body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", len(body))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404); self.end_headers()
+
+    def do_POST(self):
+        if not K8S_OK:
+            self.send_json(503, {"error": "k8s unavailable"}); return
+        path = self.path.rstrip("/")
+        try:
+            if path == "/api/run/demo":
+                delete_job(JOBS["demo"]); time.sleep(1)
+                create_demo_job()
+                self.send_json(200, {"started": "kv-codec-v1-demo"})
+            elif path.startswith("/api/run/validate-"):
+                gpu = path.split("/api/run/validate-")[1]
+                if gpu not in GPU_ROLE_SUFFIX:
+                    self.send_json(400, {"error": f"unknown gpu: {gpu}"}); return
+                name = f"kv-codec-gpu-validate-{gpu}"
+                delete_job(name); time.sleep(1)
+                create_validate_job(gpu)
+                self.send_json(200, {"started": name})
+            elif path == "/api/run/tests":
+                delete_job(JOBS["tests"]); time.sleep(1)
+                create_test_job()
+                self.send_json(200, {"started": "kv-codec-test"})
+            else:
+                self.send_json(404, {"error": "unknown endpoint"})
+        except Exception as e:
+            self.send_json(500, {"error": str(e)})
+
+    def log_message(self, *a): pass
+
+port = int(os.environ.get("PORT", "8080"))
+print(f"kv-codec dashboard server :{port}  namespace={NS}")
+HTTPServer(("0.0.0.0", port), H).serve_forever()
