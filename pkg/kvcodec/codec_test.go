@@ -491,6 +491,226 @@ func TestReformat_DtypeMismatch(t *testing.T) {
 	t.Logf("✓ Dtype mismatch rejected: %v", err)
 }
 
+// ─── vLLM v1 interleaved layout tests ────────────────────────────────────────
+//
+// Tests for the new vLLM v1 LBHNC and LBNHC interleaved formats.
+// These are the layouts produced by reshape_and_cache_flash in vLLM v1.
+
+var v1Configs = []struct {
+	name string
+	H, T, D int
+}{
+	{"llama3-8b", 8, 16, 128},
+	{"falcon-180b", 32, 16, 128},
+	{"gemma2", 8, 32, 256},
+	{"deepseek-mla", 8, 16, 64},
+}
+
+// TestV1_LBHNC_Roundtrip verifies that LBHNC encode→decode round-trips correctly.
+// This is the FLASH_ATTN layout: [H, T, 2D] interleaved.
+func TestV1_LBHNC_Roundtrip(t *testing.T) {
+	for _, cfg := range v1Configs {
+		for _, dtype := range []Dtype{DtypeBF16, DtypeFP16} {
+			name := fmt.Sprintf("%s/%s", cfg.name, dtype)
+			t.Run(name, func(t *testing.T) {
+				l := NvidiaV1FlashAttn(cfg.H, cfg.D, cfg.T, dtype)
+				kRef, vRef := makeCanonical(l, 42)
+				kBytes, _, err := v1LBHNCEncodeFromCanonical(kRef, vRef, l)
+				if err != nil {
+					t.Fatalf("encode: %v", err)
+				}
+				// kBytes is [H,T,2D]; V bytes = nil for v1
+				kGot, vGot, err := v1LBHNCDecodeToCanonical(kBytes, l)
+				if err != nil {
+					t.Fatalf("decode: %v", err)
+				}
+				tol := dtypeTol(dtype)
+				assertClose(t, "K", kRef, kGot, tol)
+				assertClose(t, "V", vRef, vGot, tol)
+				n := l.NumKVHeads * l.BlockSize * l.HeadDim
+				t.Logf("✓ LBHNC roundtrip %s: %d elements within tol %.4f", name, n, tol)
+			})
+		}
+	}
+}
+
+// TestV1_LBNHC_Roundtrip verifies that LBNHC encode→decode round-trips correctly.
+// This is the FlashInfer layout: [T, H, 2D] interleaved.
+func TestV1_LBNHC_Roundtrip(t *testing.T) {
+	for _, cfg := range v1Configs {
+		for _, dtype := range []Dtype{DtypeBF16, DtypeFP16} {
+			name := fmt.Sprintf("%s/%s", cfg.name, dtype)
+			t.Run(name, func(t *testing.T) {
+				l := NvidiaV1FlashInfer(cfg.H, cfg.D, cfg.T, dtype)
+				kRef, vRef := makeCanonical(l, 42)
+				kBytes, _, err := v1LBNHCEncodeFromCanonical(kRef, vRef, l)
+				if err != nil {
+					t.Fatalf("encode: %v", err)
+				}
+				kGot, vGot, err := v1LBNHCDecodeToCanonical(kBytes, l)
+				if err != nil {
+					t.Fatalf("decode: %v", err)
+				}
+				tol := dtypeTol(dtype)
+				assertClose(t, "K", kRef, kGot, tol)
+				assertClose(t, "V", vRef, vGot, tol)
+				n := l.NumKVHeads * l.BlockSize * l.HeadDim
+				t.Logf("✓ LBNHC roundtrip %s: %d elements within tol %.4f", name, n, tol)
+			})
+		}
+	}
+}
+
+// TestV1_FlashAttnToFlashInfer tests the core demo scenario:
+// T4 (FLASH_ATTN, LBHNC) → codec → L4 (FlashInfer, LBNHC)
+//
+// This is a within-NVIDIA, same-vendor mismatch in vLLM v1.
+// Compatible() returns false because VendorClass differs.
+// Reformat() converts [H,T,2D] → canonical → [T,H,2D].
+func TestV1_FlashAttnToFlashInfer(t *testing.T) {
+	for _, cfg := range v1Configs {
+		for _, dtype := range []Dtype{DtypeBF16, DtypeFP16} {
+			name := fmt.Sprintf("FlashAttn→FlashInfer/%s/%s", cfg.name, dtype)
+			t.Run(name, func(t *testing.T) {
+				src := NvidiaV1FlashAttn(cfg.H, cfg.D, cfg.T, dtype)   // T4 LBHNC
+				dst := NvidiaV1FlashInfer(cfg.H, cfg.D, cfg.T, dtype)  // L4 LBNHC
+
+				// Confirm incompatibility is detected
+				if Compatible(src, dst) {
+					t.Fatal("Compatible() should return false for LBHNC vs LBNHC")
+				}
+
+				// Build a LBHNC block (as T4 prefill would produce)
+				kRef, vRef := makeCanonical(src, 77)
+				kBytes, _, err := v1LBHNCEncodeFromCanonical(kRef, vRef, src)
+				if err != nil {
+					t.Fatalf("encode LBHNC: %v", err)
+				}
+				srcBlock := KVBlock{K: kBytes, V: nil, Src: src}
+
+				// Reformat → LBNHC (as L4 FlashInfer decode expects)
+				dstBlock, err := Reformat(srcBlock, dst)
+				if err != nil {
+					t.Fatalf("Reformat: %v", err)
+				}
+
+				// Decode the LBNHC result and compare to original canonical
+				kGot, vGot, err := v1LBNHCDecodeToCanonical(dstBlock.K, dst)
+				if err != nil {
+					t.Fatalf("decode LBNHC: %v", err)
+				}
+
+				tol := dtypeTol(dtype)
+				assertClose(t, "K", kRef, kGot, tol)
+				assertClose(t, "V", vRef, vGot, tol)
+				n := src.NumKVHeads * src.BlockSize * src.HeadDim
+				t.Logf("✓ %s: %d elements within tol %.4f (LBHNC→LBNHC codec working)", name, n, tol)
+			})
+		}
+	}
+}
+
+// TestV1_FlashInferToFlashAttn tests the reverse path:
+// L4 (FlashInfer, LBNHC) → codec → T4 (FLASH_ATTN, LBHNC)
+func TestV1_FlashInferToFlashAttn(t *testing.T) {
+	for _, cfg := range v1Configs {
+		for _, dtype := range []Dtype{DtypeBF16, DtypeFP16} {
+			name := fmt.Sprintf("FlashInfer→FlashAttn/%s/%s", cfg.name, dtype)
+			t.Run(name, func(t *testing.T) {
+				src := NvidiaV1FlashInfer(cfg.H, cfg.D, cfg.T, dtype)
+				dst := NvidiaV1FlashAttn(cfg.H, cfg.D, cfg.T, dtype)
+
+				if Compatible(src, dst) {
+					t.Fatal("Compatible() should return false for LBNHC vs LBHNC")
+				}
+
+				kRef, vRef := makeCanonical(src, 88)
+				kBytes, _, err := v1LBNHCEncodeFromCanonical(kRef, vRef, src)
+				if err != nil {
+					t.Fatalf("encode LBNHC: %v", err)
+				}
+				srcBlock := KVBlock{K: kBytes, V: nil, Src: src}
+
+				dstBlock, err := Reformat(srcBlock, dst)
+				if err != nil {
+					t.Fatalf("Reformat: %v", err)
+				}
+
+				kGot, vGot, err := v1LBHNCDecodeToCanonical(dstBlock.K, dst)
+				if err != nil {
+					t.Fatalf("decode LBHNC: %v", err)
+				}
+
+				tol := dtypeTol(dtype)
+				assertClose(t, "K", kRef, kGot, tol)
+				assertClose(t, "V", vRef, vGot, tol)
+				n := src.NumKVHeads * src.BlockSize * src.HeadDim
+				t.Logf("✓ %s: %d elements within tol %.4f (LBNHC→LBHNC codec working)", name, n, tol)
+			})
+		}
+	}
+}
+
+// TestV1_V0ToV1 tests cross-version: vLLM v0 tiled → vLLM v1 LBHNC.
+// This is what happens if a v0 prefill node sends KV to a v1 decode node.
+func TestV1_V0ToV1(t *testing.T) {
+	for _, cfg := range v1Configs {
+		for _, dtype := range []Dtype{DtypeBF16, DtypeFP16} {
+			name := fmt.Sprintf("V0tiled→V1LBHNC/%s/%s", cfg.name, dtype)
+			t.Run(name, func(t *testing.T) {
+				src := NvidiaAmpere(cfg.H, cfg.D, cfg.T, dtype)
+				dst := NvidiaV1FlashAttn(cfg.H, cfg.D, cfg.T, dtype)
+
+				if Compatible(src, dst) {
+					t.Fatal("Compatible() must be false for v0 vs v1")
+				}
+
+				block := makeBlock(t, src, 55)
+				dstBlock, err := Reformat(block, dst)
+				if err != nil {
+					t.Fatalf("Reformat v0→v1: %v", err)
+				}
+
+				// Decode v1 result and compare to v0 source canonical
+				kGot, vGot, err := v1LBHNCDecodeToCanonical(dstBlock.K, dst)
+				if err != nil {
+					t.Fatalf("decode v1: %v", err)
+				}
+
+				// Re-decode source to canonical for comparison
+				kRef, vRef, err := nvidiaDecodeToCanonical(block.K, block.V, src)
+				if err != nil {
+					t.Fatalf("decode v0: %v", err)
+				}
+
+				tol := dtypeTol(dtype)
+				assertClose(t, "K", kRef, kGot, tol)
+				assertClose(t, "V", vRef, vGot, tol)
+				t.Logf("✓ %s: v0 tiled → v1 LBHNC preserved", name)
+			})
+		}
+	}
+}
+
+// TestV1_Compatible_SameLayout verifies fast path for identical v1 layouts.
+func TestV1_Compatible_SameLayout(t *testing.T) {
+	l := NvidiaV1FlashAttn(8, 128, 16, DtypeBF16)
+	if !Compatible(l, l) {
+		t.Error("same v1 layout should be Compatible")
+	}
+	t.Log("✓ Same v1 layout → Compatible() = true (fast path)")
+}
+
+// TestV1_Compatible_DifferentSubLayouts verifies LBHNC and LBNHC are not compatible.
+func TestV1_Compatible_DifferentSubLayouts(t *testing.T) {
+	lbhnc := NvidiaV1FlashAttn(8, 128, 16, DtypeBF16)
+	lbnhc := NvidiaV1FlashInfer(8, 128, 16, DtypeBF16)
+	if Compatible(lbhnc, lbnhc) {
+		t.Error("LBHNC and LBNHC should NOT be Compatible — different VendorClass")
+	}
+	t.Log("✓ LBHNC vs LBNHC → Compatible() = false (codec required)")
+}
+
 // ─── Benchmarks ───────────────────────────────────────────────────────────────
 
 func BenchmarkReformat_NvidiaToAmd_1K(b *testing.B) {

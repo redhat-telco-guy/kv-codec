@@ -9,14 +9,17 @@
 // transformation between them.
 //
 // Supported vendors:
-//   - NVIDIA Ampere (A100) and Hopper (H100)
+//   - NVIDIA Ampere (A100) and Hopper (H100) — vLLM v0 paged-tiled layout
+//   - NVIDIA vLLM v1 LBHNC — interleaved [H,T,2D], FLASH_ATTN default
+//   - NVIDIA vLLM v1 LBNHC — interleaved [T,H,2D], FlashInfer default
 //   - AMD CDNA2 (MI250) and CDNA3 (MI300X) — PagedAttn-style (vLLM v0 / ROCm legacy)
 //   - AMD CDNA3 (MI300X) — ROCM_ATTN backend (vLLM v1 default, un-tiled LHBNC layout)
 //   - Intel Gaudi2 and Gaudi3 (HPU)
 //   - Intel Xe GPU / Data Center GPU Max (XPU) — layout stub, see vendor_intel_xpu.go
 //
 // Reference layouts based on:
-//   - vLLM PagedAttention CUDA kernel (NVIDIA)
+//   - vLLM PagedAttention CUDA kernel (NVIDIA v0)
+//   - vLLM v1 flash_attn.py + flashinfer.py backends + kv_cache_layout.py (NVIDIA v1)
 //   - vLLM ROCm/HIP paged attention kernel (AMD legacy)
 //   - vLLM v1 rocm_attn.py backend (AMD v1 — LHBNC un-tiled layout)
 //   - Intel SynapseAI attention layout (Intel Gaudi)
@@ -72,8 +75,33 @@ const (
 	// vLLM v1 backends: FLASH_ATTN (Ampere default), FLASH_ATTN (Hopper via FA3).
 	// Both backends share the same paged-block storage format.
 
-	VendorNvidiaAmpere VendorClass = "nvidia-ampere" // A100, A30, A10
-	VendorNvidiaHopper VendorClass = "nvidia-hopper"  // H100, H200
+	VendorNvidiaAmpere VendorClass = "nvidia-ampere" // A100, A30, A10  — vLLM v0 paged-tiled
+	VendorNvidiaHopper VendorClass = "nvidia-hopper" // H100, H200      — vLLM v0 paged-tiled
+
+	// ── NVIDIA GPU families — vLLM v1 interleaved layouts ───────────────────
+	//
+	// vLLM v1 uses reshape_and_cache_flash which writes K and V INTERLEAVED
+	// into a single tensor per block. Two sub-layouts via VLLM_KV_CACHE_LAYOUT:
+	//
+	//   VendorNvidiaV1LBHNC — FLASH_ATTN default (VLLM_KV_CACHE_LAYOUT=LBHNC)
+	//     Per-block shape: [num_kv_heads, block_size, 2*head_size]  — heads first
+	//     K = data[:, :, 0:D],  V = data[:, :, D:2D]
+	//
+	//   VendorNvidiaV1LBNHC — FlashInfer default (VLLM_KV_CACHE_LAYOUT=LBNHC)
+	//     Per-block shape: [block_size, num_kv_heads, 2*head_size]  — tokens first
+	//     K = data[:, :, 0:D],  V = data[:, :, D:2D]
+	//
+	// API convention: KVBlock.K holds the full interleaved bytes; KVBlock.V is nil.
+	//
+	// Source: vllm/v1/attention/backends/flash_attn.py
+	//         vllm/v1/attention/backends/flashinfer.py
+	//         vllm/v1/kv_cache_layout.py
+	//
+	// LBHNC ↔ LBNHC is a simple [H,T] ↔ [T,H] transpose — no x-tiling involved.
+	// This is the vLLM v1 within-NVIDIA incompatibility that the codec solves.
+
+	VendorNvidiaV1LBHNC VendorClass = "nvidia-v1-lbhnc" // vLLM v1 FLASH_ATTN:  [H,T,2D]
+	VendorNvidiaV1LBNHC VendorClass = "nvidia-v1-lbnhc" // vLLM v1 FlashInfer:  [T,H,2D]
 
 	// ── AMD GPU families — PagedAttn layout (vLLM v0 / ROCm legacy) ─────────
 	//
@@ -489,6 +517,49 @@ func IntelXPU(numKVHeads, headDim, blockSize int, dtype Dtype) KVLayout {
 	return KVLayout{
 		VendorClass:      VendorIntelXPU,
 		AttentionBackend: BackendXPU,
+		AttentionType:    AttentionGQA,
+		NumKVHeads:       numKVHeads,
+		HeadDim:          headDim,
+		BlockSize:        blockSize,
+		Dtype:            dtype,
+	}
+}
+
+// NvidiaV1FlashAttn returns the KV layout for NVIDIA workers running vLLM v1
+// with the FLASH_ATTN backend and the default LBHNC cache layout.
+//
+// vLLM v1 interleaves K and V into one tensor per block:
+//   shape: [num_kv_heads, block_size, 2*head_dim]  (LBHNC — heads first)
+//
+// KVBlock.K holds the full interleaved tensor; KVBlock.V is nil.
+//
+// Source: vllm/v1/attention/backends/flash_attn.py + kv_cache_layout.py
+func NvidiaV1FlashAttn(numKVHeads, headDim, blockSize int, dtype Dtype) KVLayout {
+	return KVLayout{
+		VendorClass:      VendorNvidiaV1LBHNC,
+		AttentionBackend: BackendFlashAttn,
+		AttentionType:    AttentionGQA,
+		NumKVHeads:       numKVHeads,
+		HeadDim:          headDim,
+		BlockSize:        blockSize,
+		Dtype:            dtype,
+	}
+}
+
+// NvidiaV1FlashInfer returns the KV layout for NVIDIA workers running vLLM v1
+// with the FLASHINFER backend and its default LBNHC cache layout.
+//
+// vLLM v1 interleaves K and V into one tensor per block:
+//   shape: [block_size, num_kv_heads, 2*head_dim]  (LBNHC — tokens first)
+//
+// KVBlock.K holds the full interleaved tensor; KVBlock.V is nil.
+// This is INCOMPATIBLE with NvidiaV1FlashAttn — axes H and T are transposed.
+//
+// Source: vllm/v1/attention/backends/flashinfer.py + kv_cache_layout.py
+func NvidiaV1FlashInfer(numKVHeads, headDim, blockSize int, dtype Dtype) KVLayout {
+	return KVLayout{
+		VendorClass:      VendorNvidiaV1LBNHC,
+		AttentionBackend: BackendFlashInfer,
 		AttentionType:    AttentionGQA,
 		NumKVHeads:       numKVHeads,
 		HeadDim:          headDim,

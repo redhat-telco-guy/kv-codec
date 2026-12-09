@@ -92,7 +92,14 @@ func decodeToCanonical(kBytes, vBytes []byte, src KVLayout) (kCanon, vCanon []fl
 		kCanon = bytesToFloat32(kBytes, src.Dtype)
 		vCanon = bytesToFloat32(vBytes, src.Dtype)
 
-	// NVIDIA — paged-tiled layout: K [H, D/x, T, x], V [H, D, T]
+	// NVIDIA vLLM v1 — interleaved K+V; kBytes holds the full [H,T,2D] or [T,H,2D] tensor.
+	// vBytes is nil for these layouts (V is embedded in kBytes).
+	case VendorNvidiaV1LBHNC:
+		kCanon, vCanon, err = v1LBHNCDecodeToCanonical(kBytes, src)
+	case VendorNvidiaV1LBNHC:
+		kCanon, vCanon, err = v1LBNHCDecodeToCanonical(kBytes, src)
+
+	// NVIDIA vLLM v0 — paged-tiled layout: K [H, D/x, T, x], V [H, D, T]
 	case VendorNvidiaAmpere, VendorNvidiaHopper:
 		kCanon, vCanon, err = nvidiaDecodeToCanonical(kBytes, vBytes, src)
 
@@ -128,7 +135,13 @@ func encodeFromCanonical(kCanon, vCanon []float32, dst KVLayout) (kBytes, vBytes
 		kBytes = float32ToBytes(kCanon, dst.Dtype)
 		vBytes = float32ToBytes(vCanon, dst.Dtype)
 
-	// NVIDIA — paged-tiled layout
+	// NVIDIA vLLM v1 — interleaved K+V; returns kBytes=[H,T,2D] or [T,H,2D], vBytes=nil.
+	case VendorNvidiaV1LBHNC:
+		kBytes, vBytes, err = v1LBHNCEncodeFromCanonical(kCanon, vCanon, dst)
+	case VendorNvidiaV1LBNHC:
+		kBytes, vBytes, err = v1LBNHCEncodeFromCanonical(kCanon, vCanon, dst)
+
+	// NVIDIA vLLM v0 — paged-tiled layout
 	case VendorNvidiaAmpere, VendorNvidiaHopper:
 		kBytes, vBytes, err = nvidiaEncodeFromCanonical(kCanon, vCanon, dst)
 
