@@ -209,8 +209,8 @@ def create_demo_job():
                         image="python:3.11-slim",
                         command=["/bin/bash","-c"], args=["pip install numpy -q && " + DEMO_SCRIPT],
                         resources=client.V1ResourceRequirements(
-                            limits={"nvidia.com/gpu":"1","memory":"8Gi","cpu":"4"},
-                            requests={"nvidia.com/gpu":"1","memory":"4Gi","cpu":"2"}),
+                            limits={"memory":"2Gi","cpu":"2"},
+                            requests={"memory":"512Mi","cpu":"500m"}),
                         env=[client.V1EnvVar(name="VLLM_KV_CACHE_LAYOUT",value="LBHNC")],
                         security_context=client.V1SecurityContext(
                             allow_privilege_escalation=False, run_as_non_root=False)
@@ -242,8 +242,8 @@ def create_validate_job(gpu_key):
                         image="python:3.11-slim",
                         command=["/bin/bash","-c"], args=["pip install numpy -q && " + VALIDATE_SCRIPT],
                         resources=client.V1ResourceRequirements(
-                            limits={"nvidia.com/gpu":"1","memory":"8Gi","cpu":"4"},
-                            requests={"nvidia.com/gpu":"1","memory":"4Gi","cpu":"2"}),
+                            limits={"memory":"2Gi","cpu":"2"},
+                            requests={"memory":"512Mi","cpu":"500m"}),
                         security_context=client.V1SecurityContext(
                             allow_privilege_escalation=False, run_as_non_root=False)
                     )]
