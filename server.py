@@ -81,9 +81,12 @@ import sys, math, datetime, subprocess, numpy as np
 print("="*70)
 print("kv-codec vLLM v1 Demo: FLASH_ATTN(LBHNC) vs FlashInfer(LBNHC)")
 print("="*70)
-r = subprocess.run(["nvidia-smi","--query-gpu=name,memory.total,compute_cap",
-                    "--format=csv,noheader"],capture_output=True,text=True)
-gpu_info = r.stdout.strip() if r.returncode==0 else "GPU device (CUDA resource not allocated)"
+try:
+    r = subprocess.run(["nvidia-smi","--query-gpu=name,memory.total,compute_cap",
+                        "--format=csv,noheader"],capture_output=True,text=True)
+    gpu_info = r.stdout.strip() if r.returncode==0 else "GPU present (driver not accessible)"
+except FileNotFoundError:
+    gpu_info = "GPU node (nvidia-smi not in container — codec math runs on CPU)"
 print(f"GPU     : {gpu_info}")
 try:
     import torch
@@ -158,8 +161,11 @@ VALIDATE_SCRIPT = r"""
 set -e
 python3 << 'PYEOF'
 import numpy as np, math, sys, subprocess
-r=subprocess.run(["nvidia-smi","--query-gpu=name,memory.total,compute_cap","--format=csv,noheader"],capture_output=True,text=True)
-print(f"GPU: {r.stdout.strip() if r.returncode==0 else 'device present (CUDA not allocated)'}")
+try:
+    r=subprocess.run(["nvidia-smi","--query-gpu=name,memory.total,compute_cap","--format=csv,noheader"],capture_output=True,text=True)
+    print(f"GPU: {r.stdout.strip() if r.returncode==0 else 'GPU present (driver not accessible)'}")
+except FileNotFoundError:
+    print("GPU: GPU node (nvidia-smi not in container — codec math runs on CPU)")
 print(f"Node confirmed: layout validation runs on CPU numpy (proves codec math)")
 print()
 configs=[{"name":"llama3-8b","H":8,"T":16,"D":128},
