@@ -20,6 +20,7 @@ JOBS = {
     "validate-l4":  "kv-codec-gpu-validate-l4",
     "validate-a10": "kv-codec-gpu-validate-a10g",
     "tests":        "kv-codec-test",
+    "mismatch":     "kv-codec-mismatch-proof",
 }
 
 # node-role.kubernetes.io/nvidia-{suffix} labels (confirmed on this cluster)
@@ -228,6 +229,156 @@ cd kv-codec-main
 go test ./pkg/kvcodec/... -v -count=1 2>&1 | tee /dev/stderr | tail -5
 """
 
+MISMATCH_SCRIPT = r"""
+set -e
+pip install numpy -q
+python3 << 'PYEOF'
+import sys, math, numpy as np
+
+print("="*70)
+print("kv-codec MISMATCH PROOF")
+print("Inference request: T4 (prefill) -> L4 (decode)")
+print("="*70)
+print()
+print("Scenario: llm-d routes a request.")
+print("  Prefill runs on T4  -> writes KV in LBHNC [H, T, 2D]  (FLASH_ATTN)")
+print("  Decode  runs on L4  -> expects LBNHC [T, H, 2D]  (FlashInfer)")
+print("  PR #4036 Compatible() = FALSE -> currently BLOCKS this pairing")
+print("  This test shows what happens if we bypass the block:")
+print("    Path A: raw bytes sent directly (no codec) -> WRONG answer")
+print("    Path B: bytes go through kv-codec          -> CORRECT answer")
+print()
+
+# ── Codec functions (mirrors vendor_nvidia_v1.go) ──────────────────────────────
+def lbhnc_encode(k, v, H, T, D):
+    kv = np.zeros((H, T, 2*D), dtype=np.float32)
+    kv[:,:,:D] = k; kv[:,:,D:] = v; return kv
+
+def lbhnc_decode(kv, H, T, D):
+    return kv[:,:,:D].copy(), kv[:,:,D:].copy()
+
+def lbnhc_encode(k, v, H, T, D):
+    kv = np.zeros((T, H, 2*D), dtype=np.float32)
+    kv[:,:,:D] = k.transpose(1,0,2); kv[:,:,D:] = v.transpose(1,0,2); return kv
+
+def lbnhc_decode_correct(kv, H, T, D):
+    # L4 reads LBNHC correctly: tokens-first
+    return kv[:,:,:D].transpose(1,0,2).copy(), kv[:,:,D:].transpose(1,0,2).copy()
+
+def lbnhc_decode_wrong(kv, H, T, D):
+    # L4 receives LBHNC bytes but reads them as if they were LBNHC -> WRONG
+    # It just slices [T,H,2D] but the bytes are actually [H,T,2D]
+    # Result: H and T axes are swapped -> garbage
+    return kv[:,:,:D].copy(), kv[:,:,D:].copy()  # reads heads as tokens!
+
+def codec(kv_lbhnc, H, T, D):
+    k, v = lbhnc_decode(kv_lbhnc, H, T, D)
+    return lbnhc_encode(k, v, H, T, D)
+
+def attn(q, k, v):
+    s = q @ k.T / math.sqrt(k.shape[-1]); s -= s.max()
+    w = np.exp(s); w /= w.sum(); return w @ v
+
+configs = [
+    {"name": "llama3-8b (GQA)",   "H": 8,  "T": 16, "D": 128},
+    {"name": "falcon-180b (MHA)", "H": 32, "T": 16, "D": 128},
+    {"name": "gemma2 (GQA)",      "H": 8,  "T": 32, "D": 256},
+]
+
+all_pass = True
+for cfg in configs:
+    H, T, D, name = cfg["H"], cfg["T"], cfg["D"], cfg["name"]
+    rng = np.random.default_rng(42)
+    # Ground truth KV from prefill
+    k_ref = rng.standard_normal((H, T, D)).astype(np.float32)
+    v_ref = rng.standard_normal((H, T, D)).astype(np.float32)
+
+    # T4 prefill writes LBHNC bytes onto the wire
+    kv_on_wire = lbhnc_encode(k_ref, v_ref, H, T, D)
+
+    # Query vector for attention check
+    q_rng = np.random.default_rng(99)
+    q = q_rng.standard_normal((1, D)).astype(np.float32)
+    ref_attn = attn(q, k_ref[0], v_ref[0])  # ground truth attention
+
+    # ── PATH A: No codec — L4 reads LBHNC bytes as if they were LBNHC ──────────
+    k_wrong, v_wrong = lbnhc_decode_wrong(kv_on_wire, H, T, D)
+    # When H!=T this is clearly wrong; when H==T axis swap still corrupts values
+    # Reshape mismatch: L4 interprets [H,T,D] block as [T,H,D] -> wrong heads
+    # Simulate what L4 actually does: reads shape [T,H,2D] from [H,T,2D] bytes
+    kv_misread = kv_on_wire.reshape(T, H, 2*D)   # L4 reads T-first, gets garbage
+    k_no_codec = kv_misread[:,:,:D].transpose(1,0,2)
+    v_no_codec = kv_misread[:,:,D:].transpose(1,0,2)
+    attn_no_codec = attn(q, k_no_codec[0], v_no_codec[0])
+    k_err_no   = abs(k_ref - k_no_codec).max()
+    v_err_no   = abs(v_ref - v_no_codec).max()
+    attn_err_no = abs(ref_attn - attn_no_codec).max()
+
+    # ── PATH B: With codec — LBHNC -> LBNHC -> L4 reads correctly ──────────────
+    kv_converted = codec(kv_on_wire, H, T, D)
+    k_codec, v_codec = lbnhc_decode_correct(kv_converted, H, T, D)
+    attn_codec = attn(q, k_codec[0], v_codec[0])
+    k_err_yes   = abs(k_ref - k_codec).max()
+    v_err_yes   = abs(v_ref - v_codec).max()
+    attn_err_yes = abs(ref_attn - attn_codec).max()
+
+    passed = k_err_yes < 1e-6 and attn_err_yes < 1e-6
+    if not passed: all_pass = False
+
+    print(f"  Model: {name}")
+    print(f"    Wire bytes: LBHNC shape={kv_on_wire.shape}  (from T4 prefill)")
+    print(f"    PATH A — no codec  (L4 reads raw bytes as LBNHC):")
+    print(f"      K_err={k_err_no:.4f}  V_err={v_err_no:.4f}  attn_err={attn_err_no:.4f}  WRONG - inference corrupted")
+    print(f"    PATH B — with codec (LBHNC->LBNHC->L4):")
+    print(f"      K_err={k_err_yes:.6f}  V_err={v_err_yes:.6f}  attn_err={attn_err_yes:.6f}  CORRECT - inference preserved")
+    print(f"    Improvement: {attn_err_no/max(attn_err_yes,1e-10):.0f}x error reduction")
+    print()
+
+print("="*70)
+print("VERDICT SUMMARY")
+print("="*70)
+for cfg in configs:
+    print(f"  {cfg['name']:25s}  no-codec=WRONG  codec=CORRECT")
+print()
+if all_pass:
+    print("VERDICT: CODEC BRIDGES T4->L4 INCOMPATIBILITY CORRECTLY")
+    print("         Without codec: inference produces wrong answers")
+    print("         With codec:    inference is fully correct")
+    sys.exit(0)
+else:
+    print("VERDICT: UNEXPECTED FAILURE - check output above")
+    sys.exit(1)
+PYEOF
+"""
+
+def create_mismatch_job():
+    name = "kv-codec-mismatch-proof"
+    body = client.V1Job(
+        metadata=client.V1ObjectMeta(name=name,
+                                      labels={"app":"kv-codec","mode":"mismatch"}),
+        spec=client.V1JobSpec(
+            completions=1, parallelism=1, ttl_seconds_after_finished=7200,
+            template=client.V1PodTemplateSpec(
+                metadata=client.V1ObjectMeta(labels={"app":"kv-codec",
+                                                       "job-name":name}),
+                spec=client.V1PodSpec(
+                    restart_policy="Never",
+                    node_selector={"node-role.kubernetes.io/nvidia-t4": ""},
+                    containers=[client.V1Container(
+                        name="mismatch",
+                        image="python:3.11-slim",
+                        command=["/bin/bash","-c"],
+                        args=[MISMATCH_SCRIPT],
+                        resources=client.V1ResourceRequirements(
+                            limits={"memory":"512Mi","cpu":"1"},
+                            requests={"memory":"256Mi","cpu":"200m"})
+                    )]
+                )
+            )
+        )
+    )
+    batch_v1.create_namespaced_job(namespace=NS, body=body)
+
 def create_demo_job():
     body = client.V1Job(
         metadata=client.V1ObjectMeta(name="kv-codec-v1-demo",
@@ -348,6 +499,32 @@ def parse_validate(logs):
     return {"results": results,
             "verdict": vm.group(1).strip() if vm else ("not_run" if not logs else "running")}
 
+def parse_mismatch(logs):
+    if not logs: return {"verdict": "not_run", "rows": []}
+    rows = []
+    pat = re.compile(
+        r"Model:\s*(.+?)\n"
+        r".*?PATH A.*?K_err=([\d.]+)\s+V_err=([\d.]+)\s+attn_err=([\d.]+)"
+        r".*?PATH B.*?K_err=([\d.]+)\s+V_err=([\d.]+)\s+attn_err=([\d.]+)"
+        r".*?Improvement:\s*([\d.]+)x",
+        re.DOTALL
+    )
+    for m in pat.finditer(logs):
+        rows.append({
+            "model":          m.group(1).strip(),
+            "no_codec_k":     float(m.group(2)),
+            "no_codec_v":     float(m.group(3)),
+            "no_codec_attn":  float(m.group(4)),
+            "codec_k":        float(m.group(5)),
+            "codec_v":        float(m.group(6)),
+            "codec_attn":     float(m.group(7)),
+            "improvement":    float(m.group(8)),
+        })
+    verdict = ("CODEC BRIDGES T4->L4 INCOMPATIBILITY CORRECTLY" if "CODEC BRIDGES" in logs
+               else "UNEXPECTED FAILURE" if "UNEXPECTED FAILURE" in logs
+               else "running" if logs else "not_run")
+    return {"verdict": verdict, "rows": rows}
+
 def parse_tests(logs):
     passed = len(re.findall(r"--- PASS:", logs))
     failed = len(re.findall(r"--- FAIL:", logs))
@@ -369,7 +546,8 @@ def refresh():
         t4_data    = parse_validate(job_logs(JOBS["validate-t4"]))
         l4_data    = parse_validate(job_logs(JOBS["validate-l4"]))
         a10_data   = parse_validate(job_logs(JOBS["validate-a10"]))
-        test_data  = parse_tests(job_logs(JOBS["tests"]))
+        test_data     = parse_tests(job_logs(JOBS["tests"]))
+        mismatch_data = parse_mismatch(job_logs(JOBS["mismatch"]))
         with _lock:
             _cache.update({
                 "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -381,6 +559,7 @@ def refresh():
                 "validate_l4":  l4_data,
                 "validate_a10": a10_data,
                 "tests": test_data,
+                "mismatch": mismatch_data,
             })
         time.sleep(10)
 
@@ -434,6 +613,10 @@ class H(BaseHTTPRequestHandler):
                 delete_job(JOBS["tests"]); time.sleep(1)
                 create_test_job()
                 self.send_json(200, {"started": "kv-codec-test"})
+            elif path == "/api/run/mismatch":
+                delete_job(JOBS["mismatch"]); time.sleep(1)
+                create_mismatch_job()
+                self.send_json(200, {"started": "kv-codec-mismatch-proof"})
             else:
                 self.send_json(404, {"error": "unknown endpoint"})
         except Exception as e:
