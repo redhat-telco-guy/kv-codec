@@ -1,0 +1,25 @@
+# Multi-stage build: compile Go binary in builder, copy to minimal runtime image.
+# Result: ~6MB image (no Python, no NumPy, no GIL).
+
+# ── Stage 1: Build ────────────────────────────────────────────────────────────
+FROM golang:1.21-alpine AS builder
+
+WORKDIR /build
+COPY codec_server.go .
+
+# No external dependencies — pure stdlib
+RUN go build -o codec-server -ldflags="-s -w" codec_server.go
+
+# ── Stage 2: Runtime ──────────────────────────────────────────────────────────
+FROM alpine:3.19
+
+# OCP runs containers as a random non-root UID — make sure the binary is world-executable
+RUN addgroup -S codec && adduser -S codec -G codec
+COPY --from=builder /build/codec-server /usr/local/bin/codec-server
+RUN chmod 755 /usr/local/bin/codec-server
+
+USER codec
+EXPOSE 9090
+ENV PORT=9090
+
+ENTRYPOINT ["/usr/local/bin/codec-server"]
